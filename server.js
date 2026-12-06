@@ -2,6 +2,7 @@ const express = require("express");
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
+const { Pool } = require("pg");
 const QRCode = require("qrcode");
 
 const PORT = process.env.PORT || 5173;
@@ -395,13 +396,16 @@ async function pollTrc20() {
   db.chainWatch.lastError = errors.join("; ");
   db.chainWatch.lastCount = count;
   db.chainWatch.lastFresh = fresh;
-  saveDb();
+  await saveDb();
 }
 
 function startChainWatch() {
   if (process.env.DISABLE_CHAIN === "1") return;
-  pollTrc20();
-  setInterval(pollTrc20, CHAIN_POLL_MS);
+  const tick = () => {
+    pollTrc20().catch((err) => console.error("chain poll failed:", err));
+  };
+  tick();
+  setInterval(tick, CHAIN_POLL_MS);
 }
 
 function ensureRechargeStore() {
@@ -542,23 +546,139 @@ function seed() {
   };
 }
 
-function loadDb() {
-  try {
-    if (fs.existsSync(DATA_FILE)) return JSON.parse(fs.readFileSync(DATA_FILE, "utf8"));
-  } catch {}
-  return seed();
-}
-function saveDb() {
-  fs.writeFileSync(DATA_FILE, JSON.stringify(db, null, 2));
+// One JSONB document, same shape as the in-memory db, so request handlers stay unchanged.
+const STATE_ID = "main";
+let pool = null;
+let db;
+// Writes run one at a time. saveDb() snapshots db before yielding, and each
+// write waits for the previous one so an older snapshot cannot land last.
+let saveChain = Promise.resolve();
+let lastSave = Promise.resolve();
+
+function sslModeOf(connectionString) {
+  const match = /[?&]sslmode=([^&]*)/i.exec(connectionString);
+  return match ? decodeURIComponent(match[1]).trim().toLowerCase() : "";
 }
 
-let db = loadDb();
-ensureRechargeStore();
-ensureUserFlags();
-ensureStuckStore();
-ensureChainStore();
-ensureAdminStore();
-ensureSiteStore();
+function isLocalDbHost(connectionString) {
+  try {
+    const host = new URL(connectionString).hostname.toLowerCase();
+    return host === "localhost" || host === "127.0.0.1" || host === "::1";
+  } catch {
+    return false;
+  }
+}
+
+// pg 8 treats sslmode=require as verify-full, which rejects Neon (and any
+// server whose certificate is not publicly trusted). uselibpqcompat=true
+// restores libpq's meaning of require: encrypt the connection, do not verify the CA.
+function poolConfig(connectionString) {
+  const mode = sslModeOf(connectionString);
+  let connectionStringOut = connectionString;
+  const config = {
+    max: 5,
+    connectionTimeoutMillis: 20000,
+    keepAlive: true,
+  };
+  if (mode === "disable") {
+    config.connectionString = connectionStringOut;
+    config.ssl = false;
+    return config;
+  }
+  if ((mode === "require" || mode === "prefer") && !/[?&]uselibpqcompat=/i.test(connectionStringOut)) {
+    connectionStringOut += (connectionStringOut.includes("?") ? "&" : "?") + "uselibpqcompat=true";
+  }
+  config.connectionString = connectionStringOut;
+  if (!mode && !isLocalDbHost(connectionStringOut)) config.ssl = { rejectUnauthorized: false };
+  return config;
+}
+
+// null: file missing. undefined: file present but unreadable (already logged).
+function readDataFile() {
+  if (!fs.existsSync(DATA_FILE)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(DATA_FILE, "utf8"));
+  } catch (err) {
+    console.error("failed to read data.json:", err);
+    return undefined;
+  }
+}
+
+function loadDb() {
+  const parsed = readDataFile();
+  if (parsed == null) return seed();
+  return parsed;
+}
+
+function saveDb() {
+  if (!pool) {
+    try {
+      fs.writeFileSync(DATA_FILE, JSON.stringify(db, null, 2));
+    } catch (err) {
+      console.error("failed to write data.json:", err);
+      throw err;
+    }
+    return;
+  }
+  let payload;
+  try {
+    payload = JSON.stringify(db);
+  } catch (err) {
+    console.error("failed to serialize app state:", err);
+    throw err;
+  }
+  const run = saveChain.then(() =>
+    pool.query(
+      `INSERT INTO app_state (id, data, updated_at)
+       VALUES ($1, $2::jsonb, NOW())
+       ON CONFLICT (id) DO UPDATE
+         SET data = EXCLUDED.data, updated_at = NOW()`,
+      [STATE_ID, payload]
+    )
+  );
+  saveChain = run.then(
+    () => {},
+    (err) => {
+      console.error("postgres save failed:", err);
+    }
+  );
+  lastSave = run;
+  return run;
+}
+
+async function initStorage() {
+  const connectionString = String(process.env.DATABASE_URL || "").trim();
+  if (!connectionString) {
+    db = loadDb();
+    console.log("storage: local file data.json");
+    return;
+  }
+  pool = new Pool(poolConfig(connectionString));
+  pool.on("error", (err) => console.error("postgres pool error:", err));
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS app_state (
+      id TEXT PRIMARY KEY,
+      data JSONB NOT NULL,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `);
+  const existing = await pool.query("SELECT data FROM app_state WHERE id = $1", [STATE_ID]);
+  const row = existing.rows[0];
+  if (row && row.data && typeof row.data === "object") {
+    db = row.data;
+    console.log("storage: postgres (existing app_state row)");
+    return;
+  }
+  const imported = readDataFile();
+  if (imported && typeof imported === "object") {
+    db = imported;
+    console.log("storage: imported data.json into empty postgres");
+  } else {
+    db = seed();
+    console.log(imported === undefined ? "storage: data.json unreadable, seeded postgres" : "storage: seeded postgres");
+  }
+  await saveDb();
+}
 
 function ensureStuckStore() {
   if (!Array.isArray(db.stuckPlans)) db.stuckPlans = [];
@@ -1108,13 +1228,32 @@ app.use((req, _res, next) => {
 
 function api(method, route, handler) {
   app[method](route, (req, res) => {
+    const prevSave = lastSave;
+    let out;
     try {
-      const out = handler(req, res);
-      if (out && typeof out.then === "function") return;
-      if (out !== undefined) res.json(out);
+      out = handler(req, res);
     } catch (e) {
-      res.json(fail(e.message || "Server error"));
+      if (!res.headersSent) res.json(fail(e.message || "Server error"));
+      return;
     }
+    if (out && typeof out.then === "function") {
+      out.catch((err) => {
+        console.error(err);
+        if (!res.headersSent) res.json(fail(err.message || "Server error"));
+      });
+      return;
+    }
+    const pending = lastSave !== prevSave ? lastSave : null;
+    const send = () => {
+      if (out !== undefined && !res.headersSent) res.json(out);
+    };
+    if (!pending) {
+      send();
+      return;
+    }
+    pending.then(send, () => {
+      if (!res.headersSent) res.json(fail("failed to save data"));
+    });
   });
 }
 function both(route, handler) {
@@ -2277,12 +2416,57 @@ app.get(/^\/(?!data\/|admin\/|agent\/|assets\/|qr).*/, (_req, res) => {
   res.sendFile(path.join(PUBLIC, "index.html"));
 });
 
-app.listen(PORT, () => {
-  console.log(`XA-LUXURY clone  http://127.0.0.1:${PORT}`);
-  console.log(`Admin             http://127.0.0.1:${PORT}/admin/`);
-  console.log(`Agent             http://127.0.0.1:${PORT}/agent/`);
-  console.log(`User  2222 / 123456`);
-  console.log(`Admin ouzai888 / a321321`);
-  console.log(`TRC20 watch       ${collectionTrc20() || "(no address)"}`);
-  startChainWatch();
-});
+function shutdown(signal) {
+  if (shutdown.started) return;
+  shutdown.started = true;
+  console.log(signal + " received, flushing storage");
+  saveChain
+    .then(() => (pool ? pool.end() : undefined))
+    .then(
+      () => process.exit(0),
+      (err) => {
+        console.error("storage shutdown failed:", err);
+        process.exit(1);
+      }
+    );
+}
+process.on("SIGTERM", () => shutdown("SIGTERM"));
+process.on("SIGINT", () => shutdown("SIGINT"));
+
+async function start() {
+  try {
+    await initStorage();
+    ensureRechargeStore();
+    ensureUserFlags();
+    ensureStuckStore();
+    ensureChainStore();
+    ensureAdminStore();
+    ensureSiteStore();
+    await lastSave;
+  } catch (err) {
+    console.error("startup failed:", err);
+    if (pool) {
+      try {
+        await pool.end();
+      } catch (closeErr) {
+        console.error("postgres pool close failed:", closeErr);
+      }
+    }
+    process.exit(1);
+  }
+  const server = app.listen(PORT, () => {
+    console.log(`XA-LUXURY clone  http://127.0.0.1:${PORT}`);
+    console.log(`Admin             http://127.0.0.1:${PORT}/admin/`);
+    console.log(`Agent             http://127.0.0.1:${PORT}/agent/`);
+    console.log(`User  2222 / 123456`);
+    console.log(`Admin ouzai888 / a321321`);
+    console.log(`TRC20 watch       ${collectionTrc20() || "(no address)"}`);
+    startChainWatch();
+  });
+  server.on("error", (err) => {
+    console.error("http server failed:", err);
+    process.exit(1);
+  });
+}
+
+start();
